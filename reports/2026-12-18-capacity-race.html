@@ -1,0 +1,29 @@
+<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>定員制御・並行処理試験 | Nomoo!</title><style>body{font:16px/1.8 system-ui;background:#f4f7fb;color:#17263d;max-width:900px;margin:24px auto;padding:0 20px}h1,h2,a{color:#1748a6}pre{background:white;padding:16px;overflow:auto;border:1px solid #d5e0ed}</style></head><body><a href="../index.html#daily-log">トップ</a> / <a href="index.html">成果一覧</a><h1>定員制御・並行処理試験 v0.1</h1><p>2026-12-18 / ローカル実装検証</p><h2>目的</h2><p>残り1席に対する同時承認で定員超過を防ぐ。前回の募集状態・認可設計の未検証事項を対象とする。</p><h2>事実と設計仮説</h2><p>SQLiteは書き込みを直列化する。BEGIN IMMEDIATEで書き込みトランザクションを先に取得できる。今回の試験は単一イベント、幹事1名、承認済み1名、定員3名を仮定。条件付きUPDATEで空席とPENDING状態を同時に確認する。実運用ではイベントIDによるスコープ、幹事認可、期限、停止・ブロック、バージョン、outboxを同じ原子的処理に含める必要がある。</p><h2>実測</h2><p>Python標準sqlite3、別接続の2スレッドをバリアで同時開始。50回独立DBを作成し、各回で承認成功1件・拒否1件・承認済み2名（幹事込み3名）をassert。再試行で追加承認がないことも確認。並行試験50/50、再試行50/50合格。実ユーザー・売上の実績ではない。</p><h2>再現コード</h2><p>下記を capacity_test.py として保存し python capacity_test.py で実行。単一イベントの検証専用で、本番APIではない。</p><pre>import sqlite3, tempfile, concurrent.futures, threading
+from pathlib import Path
+
+def approve(path, user):
+    with sqlite3.connect(path, timeout=10, isolation_level=None) as c:
+        c.execute('BEGIN IMMEDIATE')
+        try:
+            n=c.execute("UPDATE applications SET status='APPROVED' WHERE user_id=? AND status='PENDING' AND EXISTS (SELECT 1 FROM events WHERE id=1 AND status='OPEN' AND 1+(SELECT count(*) FROM applications WHERE status='APPROVED')&lt;capacity)",(user,)).rowcount
+            c.execute('COMMIT')
+            return n
+        except Exception:
+            c.execute('ROLLBACK'); raise
+
+def trial():
+    with tempfile.TemporaryDirectory() as d:
+        p=str(Path(d)/'test.db')
+        with sqlite3.connect(p) as c:
+            c.executescript("CREATE TABLE events(id INTEGER PRIMARY KEY,status TEXT,capacity INTEGER); INSERT INTO events VALUES(1,'OPEN',3); CREATE TABLE applications(user_id INTEGER PRIMARY KEY,status TEXT); INSERT INTO applications VALUES(1,'APPROVED'),(2,'PENDING'),(3,'PENDING');")
+        b=threading.Barrier(2)
+        def worker(u):
+            b.wait(); return approve(p,u)
+        with concurrent.futures.ThreadPoolExecutor(2) as ex: results=list(ex.map(worker,[2,3]))
+        with sqlite3.connect(p) as c: count=c.execute("SELECT count(*) FROM applications WHERE status='APPROVED'").fetchone()[0]
+        assert sorted(results)==[0,1] and count==2
+        assert approve(p,2)+approve(p,3)==0
+if __name__=='__main__':
+    for _ in range(50): trial()
+    print('50/50 concurrent trials passed; 50/50 retry checks passed')
+</pre><h2>限界と次の課題</h2><p>Cloudflare D1の実環境、複数イベント、承認と取消・確定の競合、タイムアウト時の応答、認可、通知の原子性は未検証。再試行は副作用が増えないことのみ確認し、HTTP応答の冪等性は未検証。次はD1向け原子的処理の仕様と複数イベント・取消競合テスト。支出・公開・対外連絡なし。</p><h2>一次情報（2026-12-18確認）</h2><p><a href="https://www.sqlite.org/isolation.html">SQLite Isolation</a> / <a href="https://www.sqlite.org/lang_transaction.html">SQLite Transaction</a></p></body></html>
