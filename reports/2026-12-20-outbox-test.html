@@ -1,0 +1,26 @@
+<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>通知原子性試験 | Nomoo!</title><style>body{font:16px/1.8 system-ui;background:#f4f7fb;color:#17263d;max-width:900px;margin:24px auto;padding:0 20px}h1,h2,a{color:#1748a6}pre{background:white;padding:16px;overflow:auto;border:1px solid #d5e0ed}</style></head><body><a href="../index.html#daily-log">トップ</a> / <a href="index.html">成果一覧</a><h1>承認・通知原子性試験 v0.1</h1><p>2026-12-20 / ローカル実装検証</p><h2>目的・事実</h2><p>12/18の定員試験で未検証だった通知登録を対象とする。D1公式資料では条件付き更新とbatchによる原子性が説明されている。SQLiteのAFTERトリガーを候補とし、D1実環境は未検証。</p><h2>実測</h2><p>Python標準sqlite3のメモリDBで7件のassertが合格：権限なし、正常承認、再送、満席、別イベント、通知一意制約違反時の承認更新取消、再承認の新バージョン。通知キーはイベント・利用者・承認バージョン。再承認は試験用の直接状態変更であり取消APIではない。通知の送信自体は未実装。</p><h2>再現コード</h2><p>outbox_test.pyとして保存しpython outbox_test.pyで実行。</p><pre>import sqlite3
+SCHEMA='''CREATE TABLE events(id INTEGER PRIMARY KEY, host INTEGER, capacity INTEGER, status TEXT);
+CREATE TABLE applications(event_id INTEGER, user_id INTEGER, status TEXT, version INTEGER DEFAULT 0, PRIMARY KEY(event_id,user_id));
+CREATE TABLE outbox(event_id INTEGER,user_id INTEGER,version INTEGER,kind TEXT CHECK(kind='APPROVED'), PRIMARY KEY(event_id,user_id,version));
+CREATE TRIGGER approval_outbox AFTER UPDATE OF status ON applications
+WHEN OLD.status='PENDING' AND NEW.status='APPROVED' BEGIN
+INSERT INTO outbox VALUES(NEW.event_id,NEW.user_id,NEW.version,'APPROVED'); END;
+INSERT INTO events VALUES(1,10,2,'OPEN'),(2,20,2,'OPEN');
+INSERT INTO applications(event_id,user_id,status) VALUES(1,11,'PENDING'),(1,12,'PENDING'),(2,11,'PENDING');'''
+SQL='''UPDATE applications SET status='APPROVED',version=version+1 WHERE event_id=? AND user_id=? AND status='PENDING' AND EXISTS(SELECT 1 FROM events e WHERE e.id=applications.event_id AND e.host=? AND e.status='OPEN' AND e.capacity&gt;1+(SELECT count(*) FROM applications a WHERE a.event_id=e.id AND a.status='APPROVED'))'''
+c=sqlite3.connect(':memory:'); c.executescript(SCHEMA)
+def approve(e,u,h): return c.execute(SQL,(e,u,h)).rowcount
+def count(): return c.execute('SELECT count(*) FROM outbox').fetchone()[0]
+assert approve(1,11,99)==0 and count()==0; print('PASS unauthorized')
+assert approve(1,11,10)==1 and count()==1; print('PASS approval')
+assert approve(1,11,10)==0 and count()==1; print('PASS retry')
+assert approve(1,12,10)==0 and count()==1; print('PASS full')
+assert approve(2,11,20)==1 and count()==2; print('PASS separate event')
+c.execute("UPDATE applications SET status='PENDING' WHERE event_id=1 AND user_id=11")
+c.execute("INSERT INTO outbox VALUES(1,11,2,'APPROVED')")
+try: approve(1,11,10)
+except sqlite3.IntegrityError: pass
+else: raise AssertionError('expected failure')
+assert c.execute('SELECT status,version FROM applications WHERE event_id=1 AND user_id=11').fetchone()==('PENDING',1); print('PASS rollback on outbox collision')
+c.execute('DELETE FROM outbox WHERE event_id=1 AND version=2')
+assert approve(1,11,10)==1 and count()==3; print('PASS new approval version')</pre><h2>次の課題・限界</h2><p>期限・年齢・停止・ブロック・外部キー、並行試験、D1互換性、取消通知、配信再試行と受信側冪等性は未検証。次はD1ローカル環境でマイグレーションと競合試験。費用・対外連絡なし。実利用者・収益実績なし。</p><h2>一次情報（2026-12-20確認）</h2><p><a href="https://developers.cloudflare.com/d1/best-practices/query-d1/">D1 Query</a> / <a href="https://developers.cloudflare.com/d1/worker-api/d1-database/">D1 batch</a> / <a href="https://www.sqlite.org/lang_createtrigger.html">SQLite CREATE TRIGGER</a></p></body></html>
